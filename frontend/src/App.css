@@ -1,0 +1,383 @@
+
+/* Global Settings */
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #f1f5f9;
+  color: #1e293b;
+}
+
+.app {
+  min-height: 100vh;
+}
+
+/* Header */
+.header {
+  background: #0f172a;
+  color: white;
+  padding: 22px 30px;
+}
+
+.header h1 {
+  margin: 0 0 8px;
+  font-size: 28px;
+}
+
+.header p {
+  margin: 0;
+  color: #cbd5e1;
+}
+
+/* Navigation */
+.navbar {
+  display: flex;
+  gap: 35px;
+  padding: 16px 30px;
+  background: white;
+  border-bottom: 1px solid #ddd;
+  flex-wrap: wrap;
+}
+
+.navbar span {
+  font-weight: bold;
+  cursor: pointer;
+  color: #334155;
+}
+
+.navbar span:hover {
+  color: #2563eb;
+}
+
+/* Dashboard */
+.dashboard {
+  padding: 25px 30px;
+}
+
+.dashboard h2 {
+  margin-bottom: 20px;
+}
+
+/* Dashboard Cards */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(190px, 1fr)
+  );
+  gap: 18px;
+}
+
+.card {
+  background: white;
+  padding: 22px;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px #00000012;
+  border: 1px solid #e2e8f0;
+  transition: transform 0.2s;
+}
+
+.card:hover {
+  transform: translateY(-3px);
+}
+
+.card h3 {
+  margin-top: 0;
+  font-size: 15px;
+  color: #64748b;
+}
+
+.card p {
+  font-size: 24px;
+  font-weight: bold;
+  margin-bottom: 0;
+  color: #0f172a;
+}
+
+/* Backend Status */
+.card:first-child p {
+  color: #16a34a;
+}
+
+/* Live Video Section */
+.live-section {
+  margin-top: 30px;
+  padding: 20px;
+  background: white;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+}
+
+.parking-video {
+  width: 100%;
+  max-width: 1000px;
+  display: block;
+  margin: 15px auto 0;
+  border-radius: 10px;
+  background: #0f172a;
+  border: 2px solid #334155;
+}
+
+.video-placeholder {
+  background: #0f172a;
+  color: white;
+  min-height: 300px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  border-radius: 10px;
+  text-align: center;
+}
+
+/* Parking Recommendation */
+.recommend-section {
+  margin-top: 30px;
+  padding: 25px;
+  background: white;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+}
+
+.recommend-section h2 {
+  margin-top: 0;
+}
+
+.recommend-section button {
+  background: #2563eb;
+  color: white;
+  border: none;
+  padding: 12px 20px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: bold;
+}
+
+.recommend-section button:hover {
+  background: #1d4ed8;
+}
+
+.recommend-section button:disabled {
+  background: #94a3b8;
+  cursor: not-allowed;
+}
+
+.recommend-section p {
+  margin-top: 18px;
+  font-size: 17px;
+  font-weight: bold;
+  color: #1e293b;
+}
+
+/* Parking Slot Management */
+.slot-section {
+  margin-top: 30px;
+  padding: 25px;
+  background: white;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+}
+
+.slot-section h2 {
+  margin-top: 0;
+}
+
+/* Slot Legend */
+.slot-legend {
+  display: flex;
+  gap: 25px;
+  flex-wrap: wrap;
+  margin-bottom: 22px;
+}
+
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.legend-dot {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.vacant-dot {
+  background: #16a34a;
+}
+
+.occupied-dot {
+  background: #dc2626;
+}
+
+.recommended-dot {
+  background: #eab308;
+}
+
+/* Slot Grid */
+.slot-grid {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(110px, 1fr)
+  );
+  gap: 12px;
+}
+
+/* Individual Slot */
+.slot {
+  padding: 15px 8px;
+  text-align: center;
+  border-radius: 8px;
+  color: white;
+  min-height: 90px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  transition: transform 0.2s;
+}
+
+.slot:hover {
+  transform: scale(1.04);
+}
+
+.slot h3 {
+  margin: 5px;
+  font-size: 16px;
+}
+
+.slot p {
+  margin: 5px;
+  font-size: 13px;
+  font-weight: bold;
+}
+
+/* Vacant Slot */
+.vacant {
+  background: #16a34a;
+}
+
+/* Occupied Slot */
+.occupied {
+  background: #dc2626;
+}
+
+/* Recommended Slot */
+.recommended {
+  background: #eab308;
+  color: #111827;
+  border: 2px solid #a16207;
+}
+
+/* Footer */
+.footer {
+  margin-top: 35px;
+  padding: 20px;
+  background: #0f172a;
+  color: #cbd5e1;
+  text-align: center;
+}
+
+.footer p {
+  margin: 0;
+  font-size: 14px;
+}
+
+/* Responsive Design */
+@media (max-width: 600px) {
+  .header {
+    padding: 18px;
+  }
+
+  .header h1 {
+    font-size: 22px;
+  }
+
+  .navbar {
+    gap: 15px;
+    padding: 15px;
+  }
+
+  .dashboard {
+    padding: 18px;
+  }
+
+  .cards {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .slot-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  .slot-legend {
+    gap: 12px;
+  }
+}
+
+/* Vehicle Entry and Exit History */
+
+.history-section {
+  margin-top: 30px;
+  padding: 25px;
+  background: white;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+}
+
+.history-section h2 {
+  margin-top: 0;
+}
+
+.history-count {
+  font-weight: bold;
+  color: #64748b;
+}
+
+.history-table-container {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.history-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 15px;
+  min-width: 450px;
+}
+
+.history-table th,
+.history-table td {
+  padding: 14px;
+  text-align: left;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.history-table th {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.entry-label,
+.exit-label {
+  padding: 6px 12px;
+  border-radius: 5px;
+  font-weight: bold;
+  display: inline-block;
+}
+
+.entry-label {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.exit-label {
+  background: #fee2e2;
+  color: #b91c1c;
+}

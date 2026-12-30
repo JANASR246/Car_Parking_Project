@@ -1,380 +1,596 @@
-"""
-AI Smart Parking System for parking.mp4
-
-Controls (click the OpenCV video window before using keys):
-  P       Play / pause
-  Mouse   While paused in SELECT mode: click two opposite corners per slot
-  S       Save slots and start monitoring
-  E       Select entry point (then click video)
-  X       Select exit point (then click video)
-  A       Driver assistant: recommend a vacant slot
-  C       Clear all slots and start selection again
-  R       Clear entry, exit and recommendation
-  Mouse wheel  Zoom in/out around the cursor
-  Q / Esc Quit
-
-slots.json format: [[x1, y1, x2, y2], ...] in original video coordinates.
-
-Note: Occupancy is a basic image-processing estimate, not trained AI detection.
-Entry-to-all-vacant-slot and vacant-slot-to-exit arrows are visual straight-line guidance, not road-aware routing.
-"""
 
 import cv2
 import json
+import math
 from pathlib import Path
+from ultralytics import YOLO
 
 BASE = Path(__file__).resolve().parent
 VIDEO = BASE / "parking.mp4"
 SLOTS_FILE = BASE / "slots.json"
-WINDOW = "AI Smart Parking System"
+POINTS_FILE = BASE / "entry_exit.json"
 
-DISPLAY_WIDTH = 1100
-OCCUPANCY_THRESHOLD = 0.12
+MODEL = "yolov8n.pt"
+WINDOW = "YOLO Smart Parking"
 
-if not VIDEO.is_file():
-    raise SystemExit(
-        f"Video file not found: {VIDEO}\n"
-        "Put parking.mp4 in the same folder as parking.py."
-    )
+# Vehicle classes: car, motorcycle, bus, truck
+VEHICLE_CLASSES = [2, 3, 5, 7]
 
-cap = cv2.VideoCapture(str(VIDEO))
-if not cap.isOpened():
-    raise SystemExit("OpenCV could not open parking.mp4.")
+# Tune this threshold for your video
+YOLO_CONF = 0.25
+SLOT_OVERLAP_THRESHOLD = 0.20
 
-ok, first_frame = cap.read()
-if not ok:
-    cap.release()
-    raise SystemExit("Could not read the first frame of parking.mp4.")
-
-H, W = first_frame.shape[:2]
-DISPLAY_SCALE = min(1.0, DISPLAY_WIDTH / W)
-DW = max(1, int(W * DISPLAY_SCALE))
-DH = max(1, int(H * DISPLAY_SCALE))
-
-# Slot coordinates always remain in ORIGINAL video coordinates.
 slots = []
-if SLOTS_FILE.exists():
-    try:
-        loaded = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
-        if isinstance(loaded, list):
-            for item in loaded:
-                if (isinstance(item, list) and len(item) == 4
-                        and all(isinstance(v, (int, float)) for v in item)):
-                    x1, y1, x2, y2 = map(int, item)
-                    if 0 <= x1 < x2 <= W and 0 <= y1 < y2 <= H:
-                        slots.append([x1, y1, x2, y2])
-        else:
-            print("slots.json is not a list. Starting with no saved slots.")
-    except (json.JSONDecodeError, OSError) as exc:
-        print(f"Cannot load slots.json: {exc}. Starting with no saved slots.")
-
-mode = "monitor" if slots else "select"
-playing = True
-frame = first_frame.copy()
-select_points = []
-entry_point = None
+entry = None
 exit_point = None
-target_slot = None
-last_status = {}
+recommended = None
+slot_states = []
 
-# Zoom viewport, in original video coordinates.
+# Entry/exit car counters (unique YOLO tracking IDs)
+entry_count = 0
+exit_count = 0
+entry_counted_ids = set()
+exit_counted_ids = set()
+GATE_RADIUS = 55  # pixels around the saved entry/exit points
+
 zoom = 1.0
-view_cx = W / 2.0
-view_cy = H / 2.0
-MIN_ZOOM = 1.0
-MAX_ZOOM = 4.0
+view_x = 0.0
+view_y = 0.0
+width = height = 0
+
+paused = False
+mode = "normal"
+first_corner = None
+dragging = False
+last_mouse = None
+current_frame = None
 
 
-def viewport():
-    """Return the visible crop in original frame coordinates."""
-    vw = W / zoom
-    vh = H / zoom
-    left = max(0.0, min(W - vw, view_cx - vw / 2.0))
-    top = max(0.0, min(H - vh, view_cy - vh / 2.0))
-    return left, top, vw, vh
+def load_data():
+    global slots, entry, exit_point
 
+    if SLOTS_FILE.exists():
+        try:
+            data = json.loads(SLOTS_FILE.read_text())
+            slots = [
+                list(map(int, s)) for s in data
+                if isinstance(s, list) and len(s) == 4
+            ]
+        except Exception as e:
+            print("Slot loading error:", e)
+            slots = []
 
-def display_to_original(x, y):
-    left, top, vw, vh = viewport()
-    ox = int(left + (x / DW) * vw)
-    oy = int(top + (y / DH) * vh)
-    return max(0, min(W - 1, ox)), max(0, min(H - 1, oy))
-
-
-def original_to_display(point):
-    left, top, vw, vh = viewport()
-    x, y = point
-    return (
-        int((x - left) * DW / vw),
-        int((y - top) * DH / vh)
-    )
+    if POINTS_FILE.exists():
+        try:
+            data = json.loads(POINTS_FILE.read_text())
+            entry = data.get("entry")
+            exit_point = data.get("exit")
+        except Exception:
+            entry = exit_point = None
 
 
 def save_slots():
-    SLOTS_FILE.write_text(json.dumps(slots, indent=2), encoding="utf-8")
-    print(f"Saved {len(slots)} parking spaces to {SLOTS_FILE}")
+    SLOTS_FILE.write_text(json.dumps(slots, indent=2))
+    print("Parking slots saved:", len(slots))
 
 
-def mouse_callback(event, x, y, flags, userdata):
-    global entry_point, exit_point, mode, target_slot
-    global zoom, view_cx, view_cy
+def save_points():
+    POINTS_FILE.write_text(json.dumps({
+        "entry": entry,
+        "exit": exit_point
+    }, indent=2))
+    print("Entry and exit saved.")
 
-    if event == cv2.EVENT_MOUSEWHEEL:
-        # Keep the original image point under the cursor fixed while zooming.
-        before = display_to_original(x, y)
-        if flags > 0:
-            zoom = min(MAX_ZOOM, zoom * 1.25)
-        else:
-            zoom = max(MIN_ZOOM, zoom / 1.25)
 
-        if zoom == MIN_ZOOM:
-            view_cx, view_cy = W / 2.0, H / 2.0
-        else:
-            new_vw, new_vh = W / zoom, H / zoom
-            view_cx = before[0] - (x / DW - 0.5) * new_vw
-            view_cy = before[1] - (y / DH - 0.5) * new_vh
-            view_cx = max(new_vw / 2, min(W - new_vw / 2, view_cx))
-            view_cy = max(new_vh / 2, min(H - new_vh / 2, view_cy))
+def clamp_view():
+    global view_x, view_y
+    view_x = max(0, min(view_x, width - width / zoom))
+    view_y = max(0, min(view_y, height - height / zoom))
+
+
+def screen_to_video(x, y):
+    return (
+        int(view_x + x / zoom),
+        int(view_y + y / zoom)
+    )
+
+
+def video_to_screen(point):
+    return (
+        int((point[0] - view_x) * zoom),
+        int((point[1] - view_y) * zoom)
+    )
+
+
+def zoom_at(x, y, factor):
+    global zoom, view_x, view_y
+
+    old = zoom
+    zoom = max(1.0, min(5.0, zoom * factor))
+
+    anchor_x = view_x + x / old
+    anchor_y = view_y + y / old
+
+    view_x = anchor_x - x / zoom
+    view_y = anchor_y - y / zoom
+    clamp_view()
+
+
+def get_overlap(vehicle, slot):
+    """Return overlap ratios relative to the vehicle and the slot."""
+    vx1, vy1, vx2, vy2 = vehicle
+    sx1, sy1, sx2, sy2 = slot
+
+    ix1 = max(vx1, sx1)
+    iy1 = max(vy1, sy1)
+    ix2 = min(vx2, sx2)
+    iy2 = min(vy2, sy2)
+
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0, 0.0
+
+    intersection = (ix2 - ix1) * (iy2 - iy1)
+    vehicle_area = max(1, (vx2 - vx1) * (vy2 - vy1))
+    slot_area = max(1, (sx2 - sx1) * (sy2 - sy1))
+
+    return intersection / vehicle_area, intersection / slot_area
+
+
+def detect_vehicles(model, frame):
+    result = model.predict(
+        frame,
+        classes=VEHICLE_CLASSES,
+        conf=YOLO_CONF,
+        verbose=False
+    )[0]
+
+    vehicles = []
+
+    if result.boxes is not None:
+        for box in result.boxes:
+            x1, y1, x2, y2 = map(
+                int, box.xyxy[0].tolist()
+            )
+            class_id = int(box.cls[0])
+
+            vehicles.append((x1, y1, x2, y2, class_id))
+
+    return vehicles
+
+
+
+def update_entry_exit_counts(model, frame):
+    """Count each tracked car once when it reaches the entry/exit point."""
+    global entry_count, exit_count
+
+    if entry is None and exit_point is None:
         return
 
-    if event != cv2.EVENT_LBUTTONDOWN:
+    result = model.track(
+        frame,
+        persist=True,
+        classes=[2],  # count cars only
+        conf=YOLO_CONF,
+        tracker="bytetrack.yaml",
+        verbose=False
+    )[0]
+
+    if result.boxes is None or result.boxes.id is None:
         return
 
-    point = display_to_original(x, y)
+    ids = result.boxes.id.int().cpu().tolist()
+    boxes = result.boxes.xyxy.int().cpu().tolist()
 
-    if mode == "set_entry":
-        entry_point = point
-        mode = "monitor"
-        print("Entry point selected.")
-    elif mode == "set_exit":
-        exit_point = point
-        mode = "monitor"
-        print("Exit point selected.")
-    elif mode == "select" and not playing:
-        select_points.append(point)
-        if len(select_points) == 2:
-            (ax, ay), (bx, by) = select_points
-            x1, x2 = sorted((ax, bx))
-            y1, y2 = sorted((ay, by))
-            if x2 - x1 >= 8 and y2 - y1 >= 8:
-                slots.append([x1, y1, x2, y2])
-                print(f"Marked parking space {len(slots)}.")
-            else:
-                print("Selection too small. Click two corners farther apart.")
-            select_points.clear()
+    for track_id, (x1, y1, x2, y2) in zip(ids, boxes):
+        # Bottom-centre approximates where the car touches the road.
+        center = ((x1 + x2) // 2, y2)
+
+        if entry is not None and track_id not in entry_counted_ids:
+            if math.dist(center, tuple(entry)) <= GATE_RADIUS:
+                entry_counted_ids.add(track_id)
+                entry_count += 1
+                print(f"ENTRY car counted. Total entry: {entry_count}")
+
+        if exit_point is not None and track_id not in exit_counted_ids:
+            if math.dist(center, tuple(exit_point)) <= GATE_RADIUS:
+                exit_counted_ids.add(track_id)
+                exit_count += 1
+                print(f"EXIT car counted. Total exit: {exit_count}")
 
 
-cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-cv2.resizeWindow(WINDOW, DW, DH)
-cv2.setMouseCallback(WINDOW, mouse_callback)
+def check_slots(vehicles):
+    """
+    Match detected vehicles to parking slots.
 
-fps = cap.get(cv2.CAP_PROP_FPS)
-if not fps or fps < 1 or fps > 120:
-    fps = 25.0
-frame_delay = max(1, int(1000 / fps))
+    For elevated/angled camera views, the bottom-centre of a YOLO box
+    can be a better estimate of the vehicle's ground position than its
+    geometric centre. The overlap fallback catches vehicles whose
+    detection box is larger or shifted.
+    """
+    states = []
 
-print("Video started.")
-if not slots:
-    print("No valid saved slots. Press P to pause, mark each slot with two clicks, then press S.")
-else:
-    print(f"Loaded {len(slots)} saved parking spaces.")
+    for slot in slots:
+        sx1, sy1, sx2, sy2 = slot
+        slot_w = max(1, sx2 - sx1)
+        slot_h = max(1, sy2 - sy1)
 
-while True:
-    if playing:
-        ok, next_frame = cap.read()
-        if not ok:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            ok, next_frame = cap.read()
-        if ok:
-            frame = next_frame
+        occupied = False
 
-    left, top, vw, vh = viewport()
-    x1c, y1c = int(left), int(top)
-    x2c, y2c = min(W, int(left + vw)), min(H, int(top + vh))
-    crop = frame[y1c:y2c, x1c:x2c]
-    if crop.size == 0:
-        crop = frame
-    view = cv2.resize(crop, (DW, DH))
+        for vehicle in vehicles:
+            vx1, vy1, vx2, vy2 = vehicle[:4]
 
-    vacant_ids = []
-    occupied_ids = []
+            # Test the centre and bottom-centre of the detected vehicle.
+            center_x = (vx1 + vx2) / 2.0
+            center_y = (vy1 + vy2) / 2.0
+            bottom_y = vy2 - 0.15 * max(1, vy2 - vy1)
 
-    for idx, (sx1, sy1, sx2, sy2) in enumerate(slots):
-        roi = frame[sy1:sy2, sx1:sx2]
-        if roi.size == 0:
+            center_inside = (
+                sx1 <= center_x <= sx2 and
+                sy1 <= center_y <= sy2
+            )
+            bottom_center_inside = (
+                sx1 <= center_x <= sx2 and
+                sy1 <= bottom_y <= sy2
+            )
+
+            vehicle_overlap, slot_overlap = get_overlap(
+                (vx1, vy1, vx2, vy2), slot
+            )
+
+            # Require meaningful overlap with the slot as well as
+            # a meaningful fraction of the detected vehicle.
+            overlap_match = (
+                vehicle_overlap >= 0.30 and
+                slot_overlap >= 0.12
+            )
+
+            if center_inside or bottom_center_inside or overlap_match:
+                occupied = True
+                break
+
+        states.append(occupied)
+
+    return states
+
+
+def slot_center(slot):
+    x1, y1, x2, y2 = slot
+    return ((x1 + x2) // 2, (y1 + y2) // 2)
+
+
+def render(frame, vehicles):
+    # Crop and zoom the original video frame.
+    x0, y0 = int(view_x), int(view_y)
+    crop_w = max(1, int(width / zoom))
+    crop_h = max(1, int(height / zoom))
+
+    crop = frame[
+        y0:min(height, y0 + crop_h),
+        x0:min(width, x0 + crop_w)
+    ]
+
+    view = cv2.resize(crop, (width, height))
+
+    # Draw vehicle boxes without confidence scores.
+    for x1, y1, x2, y2, class_id in vehicles:
+        p1 = video_to_screen((x1, y1))
+        p2 = video_to_screen((x2, y2))
+
+        if class_id == 2:
+            name = "Car"
+        elif class_id == 3:
+            name = "Motorcycle"
+        elif class_id == 5:
+            name = "Bus"
+        else:
+            name = "Truck"
+
+        cv2.rectangle(view, p1, p2, (255, 180, 0), 2)
+        cv2.putText(
+            view, name, (p1[0], max(20, p1[1] - 7)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+            (255, 180, 0), 2
+        )
+
+    # Draw one navigation route only.
+    if recommended is not None and recommended < len(slots):
+        if not slot_states[recommended]:
+            target = slot_center(slots[recommended])
+
+            if entry is not None:
+                cv2.arrowedLine(
+                    view,
+                    video_to_screen(entry),
+                    video_to_screen(target),
+                    (255, 100, 0), 3,
+                    tipLength=0.04
+                )
+
+            if exit_point is not None:
+                cv2.line(
+                    view,
+                    video_to_screen(target),
+                    video_to_screen(exit_point),
+                    (0, 220, 255), 3
+                )
+
+    # Draw slot dots.
+    for i, slot in enumerate(slots):
+        p = video_to_screen(slot_center(slot))
+
+        if not (0 <= p[0] < width and 0 <= p[1] < height):
             continue
 
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(gray, 60, 160)
-        edge_ratio = cv2.countNonZero(edges) / float(edges.size)
-        occupied = edge_ratio >= OCCUPANCY_THRESHOLD
-
-        center = ((sx1 + sx2) // 2, (sy1 + sy2) // 2)
-        if occupied:
-            occupied_ids.append(idx)
-        else:
-            vacant_ids.append(idx)
-
-        p1 = original_to_display((sx1, sy1))
-        p2 = original_to_display((sx2, sy2))
-        pc = original_to_display(center)
+        occupied = slot_states[i]
         color = (0, 0, 255) if occupied else (0, 220, 0)
 
-        # Show each parking space as a coloured DOT (no rectangle).
-        # Green = vacant, red = occupied.
-        cv2.circle(view, pc, 9, color, -1)
-        cv2.circle(view, pc, 11, (255, 255, 255), 1)
-        cv2.putText(view, str(idx + 1), (pc[0] + 12, pc[1] - 8),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+        cv2.circle(view, p, 9, color, -1)
+        cv2.circle(view, p, 11, (255, 255, 255), 1)
 
-    # Print a notification when a slot changes state.
-    current_status = {i: (i in occupied_ids) for i in range(len(slots))}
-    for i, status in current_status.items():
-        if i in last_status and last_status[i] != status:
-            label = "OCCUPIED" if status else "VACANT"
-            print(f"Notification: Parking space {i + 1} is now {label}.")
-    last_status = current_status
+        if i == recommended:
+            cv2.circle(view, p, 16, (0, 255, 255), 2)
 
-    # Navigation for EVERY currently vacant parking space:
-    # ENTRY road point -> each vacant slot, and each vacant slot -> EXIT road point.
-    # These are straight-line visual guides, not road-following paths.
-    for slot_id in vacant_ids:
-        sx1, sy1, sx2, sy2 = slots[slot_id]
-        slot_center = original_to_display(((sx1 + sx2) // 2, (sy1 + sy2) // 2))
-
-        if entry_point:
-            cv2.arrowedLine(
-                view, original_to_display(entry_point), slot_center,
-                (255, 120, 0), 1, tipLength=0.06
-            )
-        if exit_point:
-            cv2.arrowedLine(
-                view, slot_center, original_to_display(exit_point),
-                (0, 220, 255), 1, tipLength=0.06
-            )
-
-    # Driver assistant recommendation is highlighted with a thicker arrow.
-    if target_slot is not None:
-        if target_slot in occupied_ids or target_slot >= len(slots):
-            target_slot = None
-            print("Suggested space is no longer available. Press A for another suggestion.")
-        else:
-            sx1, sy1, sx2, sy2 = slots[target_slot]
-            destination = original_to_display(((sx1 + sx2) // 2, (sy1 + sy2) // 2))
-            if entry_point:
-                cv2.arrowedLine(view, original_to_display(entry_point), destination,
-                                (255, 120, 0), 3, tipLength=0.08)
-            if exit_point:
-                cv2.arrowedLine(view, destination, original_to_display(exit_point),
-                                (0, 220, 255), 3, tipLength=0.08)
-            cv2.putText(view, f"Recommended: Space {target_slot + 1}",
-                        (12, DH - 18), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.65, (255, 255, 255), 2)
+        cv2.putText(
+            view, str(i + 1),
+            (p[0] + 12, p[1] - 8),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+            color, 2
+        )
 
     # Entry and exit markers.
-    if entry_point:
-        ep = original_to_display(entry_point)
-        cv2.circle(view, ep, 8, (255, 120, 0), -1)
-        cv2.putText(view, "ENTRY", (ep[0] + 8, ep[1]),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 120, 0), 2)
-    if exit_point:
-        xp = original_to_display(exit_point)
-        cv2.circle(view, xp, 8, (0, 220, 255), -1)
-        cv2.putText(view, "EXIT", (xp[0] + 8, xp[1]),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 2)
+    if entry is not None:
+        p = video_to_screen(entry)
+        cv2.drawMarker(
+            view, p, (255, 0, 0),
+            cv2.MARKER_TILTED_CROSS, 24, 3
+        )
+        cv2.putText(view, "ENTRY", (p[0] + 12, p[1] + 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)
 
-    # Preview first corner while selecting.
-    for point in select_points:
-        cv2.circle(view, original_to_display(point), 7, (0, 255, 255), -1)
+    if exit_point is not None:
+        p = video_to_screen(exit_point)
+        cv2.drawMarker(
+            view, p, (0, 165, 255),
+            cv2.MARKER_TILTED_CROSS, 24, 3
+        )
+        cv2.putText(view, "EXIT", (p[0] + 12, p[1] + 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
 
-    # Status header.
-    cv2.rectangle(view, (0, 0), (DW, 86), (20, 20, 20), -1)
-    cv2.putText(view,
-                f"VACANT: {len(vacant_ids)}   OCCUPIED: {len(occupied_ids)}   TOTAL: {len(slots)}",
-                (12, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+    vacant = slot_states.count(False)
+    occupied = slot_states.count(True)
 
-    if mode == "select":
-        instruction = "SELECT: P pause/play | paused: click 2 corners per space | S save"
-    elif mode == "set_entry":
-        instruction = "Click the ENTRY point on the video"
-    elif mode == "set_exit":
-        instruction = "Click the EXIT point on the video"
-    else:
-        instruction = "P play/pause | E entry | X exit | A assistant | C reselect | R reset | Q quit"
+    inside_count = max(0, entry_count - exit_count)
+    lines = [
+        f"Total: {len(slots)} | Vacant: {vacant} | Occupied: {occupied}",
+        f"Entry Cars: {entry_count} | Exit Cars: {exit_count} | Inside: {inside_count}",
+        f"Zoom: {zoom:.1f}x | Mode: {mode.upper()}",
+        "P: Pause | C: Mark slots | S: Save | E: Entry | X: Exit",
+        "A: Recommend | R: Reset recommendation | Q: Quit",
+        "Counts use tracked cars near ENTRY/EXIT markers",
+        "Mouse wheel: Zoom | Right drag: Pan"
+    ]
 
-    cv2.putText(view, instruction[:120], (12, 55),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
-    cv2.putText(view, f"ZOOM {zoom:.1f}x  (mouse wheel)",
-                (max(10, DW - 235), DH - 15),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    for i, line in enumerate(lines):
+        cv2.putText(
+            view, line, (12, 25 + i * 25),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+            (255, 255, 255), 2
+        )
 
-    if not playing:
-        cv2.putText(view, "PAUSED", (DW - 115, 105),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+    return view
 
-    cv2.imshow(WINDOW, view)
-    key = cv2.waitKey(frame_delay if playing else 30) & 0xFF
 
-    if key in (ord("q"), 27):
-        break
-    elif key == ord("p"):
-        playing = not playing
-        if mode == "select" and playing:
-            print("Video playing. Press P again to pause before selecting slots.")
-        elif mode == "select":
-            print("Paused. Zoom with mouse wheel, then click two opposite corners per parking space.")
-    elif key == ord("s") and mode == "select":
-        if not slots:
-            print("No parking spaces selected. Pause and mark at least one space first.")
-        else:
-            save_slots()
-            mode = "monitor"
-            playing = True
-            last_status = {}
-    elif key == ord("e") and mode == "monitor":
-        mode = "set_entry"
-        print("Click the entry point in the video window.")
-    elif key == ord("x") and mode == "monitor":
-        mode = "set_exit"
-        print("Click the exit point in the video window.")
-    elif key == ord("a") and mode == "monitor":
-        if vacant_ids:
-            if entry_point:
-                ex, ey = entry_point
-                target_slot = min(
-                    vacant_ids,
-                    key=lambda i: (
-                        ((slots[i][0] + slots[i][2]) // 2 - ex) ** 2
-                        + ((slots[i][1] + slots[i][3]) // 2 - ey) ** 2
-                    )
-                )
+def mouse_callback(event, x, y, flags, param):
+    global entry, exit_point, first_corner
+    global dragging, last_mouse, view_x, view_y
+
+    if event == cv2.EVENT_MOUSEWHEEL:
+        zoom_at(x, y, 1.2 if flags > 0 else 1 / 1.2)
+
+    elif event == cv2.EVENT_RBUTTONDOWN:
+        dragging = True
+        last_mouse = (x, y)
+
+    elif event == cv2.EVENT_MOUSEMOVE and dragging:
+        dx = x - last_mouse[0]
+        dy = y - last_mouse[1]
+
+        view_x -= dx / zoom
+        view_y -= dy / zoom
+        last_mouse = (x, y)
+        clamp_view()
+
+    elif event == cv2.EVENT_RBUTTONUP:
+        dragging = False
+        last_mouse = None
+
+    elif event == cv2.EVENT_LBUTTONDOWN:
+        point = screen_to_video(x, y)
+
+        if mode == "entry":
+            entry = point
+            save_points()
+            set_mode("normal")
+            print("Common entry marked:", entry)
+
+        elif mode == "exit":
+            exit_point = point
+            save_points()
+            set_mode("normal")
+            print("Common exit marked:", exit_point)
+
+        elif mode == "mark_slots":
+            if first_corner is None:
+                first_corner = point
+                print("First corner selected.")
             else:
-                target_slot = vacant_ids[0]
-            print(f"Driver assistant recommends parking space {target_slot + 1}.")
-        else:
-            target_slot = None
-            print("Driver assistant: no vacant spaces detected.")
-    elif key == ord("c"):
-        slots.clear()
-        select_points.clear()
-        target_slot = None
-        last_status.clear()
-        mode = "select"
-        playing = False
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        ok, frame0 = cap.read()
-        if ok:
-            frame = frame0
-        zoom = 1.0
-        view_cx, view_cy = W / 2.0, H / 2.0
-        print("Slots cleared. Video paused at first frame. Mark slots and press S.")
-    elif key == ord("r"):
-        entry_point = None
-        exit_point = None
-        target_slot = None
-        if mode in ("set_entry", "set_exit"):
-            mode = "monitor"
-        print("Entry, exit and recommendation cleared.")
+                x1, y1 = first_corner
+                x2, y2 = point
 
-cap.release()
-cv2.destroyAllWindows()
+                if abs(x2 - x1) >= 3 and abs(y2 - y1) >= 3:
+                    slots.append([
+                        min(x1, x2), min(y1, y2),
+                        max(x1, x2), max(y1, y2)
+                    ])
+                    print("Slot marked:", len(slots))
+
+                first_corner = None
+
+
+def set_mode(value):
+    global mode, first_corner
+    mode = value
+    first_corner = None
+
+
+def main():
+    global width, height, paused, current_frame
+    global slot_states, recommended
+
+    if not VIDEO.exists():
+        print("parking.mp4 not found.")
+        return
+
+    if not SLOTS_FILE.exists():
+        print("slots.json not found.")
+        return
+
+    print("Loading YOLO model...")
+    model = YOLO(MODEL)
+
+    load_data()
+
+    cap = cv2.VideoCapture(str(VIDEO))
+
+    if not cap.isOpened():
+        print("Cannot open parking.mp4.")
+        return
+
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    # Warn if saved slot coordinates are outside this video's frame.
+    invalid_slots = [
+        i + 1 for i, (x1, y1, x2, y2) in enumerate(slots)
+        if x1 < 0 or y1 < 0 or x2 > width or y2 > height
+    ]
+    if invalid_slots:
+        print("\\nWARNING: Some parking slots are outside the video frame.")
+        print("Video resolution:", width, "x", height)
+        print("Invalid slot numbers:", invalid_slots)
+        print("Press C to remark slots for this video, then S to save.\\n")
+
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW, min(width, 1280), min(height, 800))
+    cv2.setMouseCallback(WINDOW, mouse_callback)
+
+    print("Loaded parking slots:", len(slots))
+
+    last_states = None
+    vehicles = []
+    state_history = []
+    HISTORY_LENGTH = 9
+
+    while True:
+        if not paused:
+            ok, frame = cap.read()
+
+            if not ok:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                continue
+
+            current_frame = frame.copy()
+
+            vehicles = detect_vehicles(model, current_frame)
+            update_entry_exit_counts(model, current_frame)
+            raw_states = check_slots(vehicles)
+
+            # Keep the last few frames and use a majority vote per slot.
+            state_history.append(raw_states)
+            if len(state_history) > HISTORY_LENGTH:
+                state_history.pop(0)
+
+            if raw_states:
+                # Require repeated evidence before changing a slot to vacant.
+                # This reduces brief missed detections while a car is parked.
+                required_votes = max(2, int(len(state_history) * 0.45))
+                slot_states = [
+                    sum(history[i] for history in state_history) >= required_votes
+                    for i in range(len(raw_states))
+                ]
+            else:
+                slot_states = []
+
+            if last_states is not None:
+                for i, state in enumerate(slot_states):
+                    if i < len(last_states) and state != last_states[i]:
+                        print(
+                            f"Slot {i + 1}: "
+                            f"{'OCCUPIED' if state else 'VACANT'}"
+                        )
+
+            last_states = slot_states.copy()
+
+        if current_frame is not None:
+            cv2.imshow(WINDOW, render(current_frame, vehicles))
+
+        key = cv2.waitKey(30 if not paused else 50) & 0xFF
+
+        if key in (ord("q"), 27):
+            break
+
+        elif key == ord("p"):
+            paused = not paused
+
+        elif key == ord("c"):
+            paused = True
+            slots.clear()
+            recommended = None
+            set_mode("mark_slots")
+            print("Mark slots using two opposite corners.")
+
+        elif key == ord("s"):
+            save_slots()
+            set_mode("normal")
+
+        elif key == ord("e"):
+            paused = True
+            set_mode("entry")
+            print("Click common road entry point.")
+
+        elif key == ord("x"):
+            paused = True
+            set_mode("exit")
+            print("Click common road exit point.")
+
+        elif key == ord("a"):
+            available = [
+                i for i, state in enumerate(slot_states)
+                if not state
+            ]
+
+            if available:
+                if entry is not None:
+                    recommended = min(
+                        available,
+                        key=lambda i: math.dist(
+                            entry, slot_center(slots[i])
+                        )
+                    )
+                else:
+                    recommended = available[0]
+
+                print("Recommended slot:", recommended + 1)
+            else:
+                recommended = None
+                print("No vacant slot detected.")
+
+        elif key == ord("r"):
+            recommended = None
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
